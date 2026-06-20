@@ -471,9 +471,8 @@ const progressInterval = Math.min(50, Math.ceil(totalMolecules / 20)); // Max 50
                     processedText = processedText.substring(0, MAX_MOLECULE_CONTENT_LENGTH) + '... [TRUNCATED]';
                 }
 
-                // Re-Determine Type locally (e.g. code block in markdown)
-                // Use the passed type as default, but refined per chunk if needed
-                const molType = (type === 'prose' && (processedText.includes('```') || processedText.includes('function') || processedText.includes('const '))) ? 'code' : type;
+                // Re-determine type locally for actual code snippets embedded in prose.
+                const molType = (type === 'prose' && this.hasCodeSyntax(processedText)) ? 'code' : type;
 
                 // Scan for concepts in this specific molecule
                 // PERFORMANCE: Skip for pure data rows (CSV lines) that have no prose
@@ -1192,9 +1191,21 @@ const progressInterval = Math.min(50, Math.ceil(totalMolecules / 20)); // Max 50
         return finalResults;
     }
 
+    private hasCodeSyntax(text: string): boolean {
+        return (
+            text.includes('```') ||
+            /^\s*import\s+[\w{*]/m.test(text) ||
+            /\bfunction\s+[A-Za-z_$][\w$]*\s*\(/.test(text) ||
+            /\bconst\s+[A-Za-z_$][\w$]*\s*=/.test(text) ||
+            /\blet\s+[A-Za-z_$][\w$]*\s*=/.test(text) ||
+            /\bclass\s+[A-Za-z_$][\w$]*/.test(text)
+        );
+    }
+
     private detectMoleculeType(text: string, filePath: string): 'prose' | 'code' | 'data' {
         // 1. File Extension hints
-        if (filePath.endsWith('.csv') || filePath.endsWith('.json') || filePath.endsWith('.yaml') || filePath.endsWith('.yml')) return 'data';
+        const ext = path.extname(filePath).toLowerCase();
+        if (['.csv', '.json', '.yaml', '.yml'].includes(ext)) return 'data';
         if (filePath.match(/\.(ts|js|py|rs|go|cpp|h|c)$/)) return 'code';
 
         // 2. Large file safety: treat files > 5MB as data to avoid regex timeout
@@ -1205,7 +1216,8 @@ const progressInterval = Math.min(50, Math.ceil(totalMolecules / 20)); // Max 50
 
         // 3. Content Heuristics
         if (text.trim().startsWith('|') && text.includes('|')) return 'data'; // Markdown Table row
-        if (text.includes('```') || text.includes('function ') || text.includes('const ') || text.includes('import ')) return 'code';
+        if (['.md', '.txt', '.rst', '.html', '.htm'].includes(ext) && !this.hasCodeSyntax(text)) return 'prose';
+        if (this.hasCodeSyntax(text)) return 'code';
 
         return 'prose';
     }

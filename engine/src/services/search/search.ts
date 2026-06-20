@@ -1533,40 +1533,65 @@ async function handlePrefixQuery(query: string, buckets: string[] = [], maxChars
       // "density:<term>" or "density:<term1>,<term2>" → count occurrences per term
       // Execute sequentially — PGlite is single-connection; Promise.all on multiple
       // db.run() calls causes "cannot drop active portal" errors.
+      const corpusResult = await db.run(
+        'SELECT COUNT(*) as molecule_count, COUNT(DISTINCT source_path) as source_count FROM molecules'
+      );
+      const totalMolecules = parseInt(String(corpusResult.rows?.[0]?.molecule_count || '0'), 10);
+      const totalSources = parseInt(String(corpusResult.rows?.[0]?.source_count || '0'), 10);
       const densityResults = [];
       for (const term of terms) {
+        const likeTerm = `%${term}%`;
+        const tagLikeTerm = `%${term.replace(/\s+/g, '_')}%`;
         const atomResult = await db.run(
-          'SELECT COUNT(*) as count FROM atoms WHERE source_path ILIKE $1 OR id ILIKE $1',
-          [`%${term}%`]
+          `SELECT COUNT(DISTINCT a.id) as count
+           FROM atoms a
+           LEFT JOIN tags t ON t.atom_id = a.id
+           WHERE a.id ILIKE $1 OR t.tag ILIKE $1 OR t.tag ILIKE $2`,
+          [likeTerm, tagLikeTerm]
         );
         const tagResult = await db.run(
-          'SELECT COUNT(*) as count FROM tags WHERE tag ILIKE $1',
-          [`%${term}%`]
+          'SELECT COUNT(*) as count FROM tags WHERE tag ILIKE $1 OR tag ILIKE $2',
+          [likeTerm, tagLikeTerm]
         );
         const molResult = await db.run(
-          `SELECT COUNT(DISTINCT m.id) as count FROM molecules m
-           JOIN atoms a ON a.compound_id = m.compound_id
-           WHERE a.source_path ILIKE $1 OR a.id ILIKE $1`,
-          [`%${term}%`]
+          `SELECT
+             COUNT(DISTINCT m.id) as molecule_count,
+             COUNT(DISTINCT m.source_path) as source_count
+           FROM molecules m
+           LEFT JOIN atoms a ON a.compound_id = m.compound_id
+           LEFT JOIN tags t ON t.atom_id = a.id
+           WHERE
+             m.content ILIKE $1 OR
+             m.source_path ILIKE $1 OR
+             m.id ILIKE $1 OR
+             a.source_path ILIKE $1 OR
+             a.id ILIKE $1 OR
+             t.tag ILIKE $1 OR
+             t.tag ILIKE $2`,
+          [likeTerm, tagLikeTerm]
         );
         
         const atomCount = parseInt(atomResult.rows?.[0]?.count || '0', 10);
         const tagCount = parseInt(tagResult.rows?.[0]?.count || '0', 10);
-        const molCount = parseInt(molResult.rows?.[0]?.count || '0', 10);
+        const molCount = parseInt(molResult.rows?.[0]?.molecule_count || '0', 10);
+        const sourceCount = parseInt(molResult.rows?.[0]?.source_count || '0', 10);
+        const docCount = sourceCount || (molCount > 0 ? 1 : 0);
+        const sourceDensityPct = parseFloat((docCount / Math.max(totalSources, 1) * 100).toFixed(2));
+        const moleculeDensityPct = parseFloat((molCount / Math.max(totalMolecules, 1) * 100).toFixed(2));
         
-        // Use mol_count (actual documents/files) for tier — not noisy atom/tag row counts.
-        // This maps directly to how many documents an external RAG pipeline should consider.
+        // Use matched source count for tiering, while still reporting matching molecules.
+        // This maps more closely to how many documents an external RAG pipeline should consider.
         const { LIGHT_DOC_THRESHOLD, MEDIUM_DOC_THRESHOLD, LIGHT_RAG_LIMIT, MEDIUM_RAG_LIMIT, HEAVY_RAG_LIMIT } = config.DENSITY;
         
         let tier: 'light' | 'medium' | 'heavy';
         let rag_limit: number;        // How many docs the external RAG should retrieve
         let rag_mode: string;         // Which mode the external RAG should use
         
-        if (molCount >= LIGHT_DOC_THRESHOLD) {
+        if (docCount >= LIGHT_DOC_THRESHOLD) {
           tier = 'light';
           rag_limit = LIGHT_RAG_LIMIT;
           rag_mode = 'fast';
-        } else if (molCount >= MEDIUM_DOC_THRESHOLD) {
+        } else if (docCount >= MEDIUM_DOC_THRESHOLD) {
           tier = 'medium';
           rag_limit = MEDIUM_RAG_LIMIT;
           rag_mode = 'balanced';
@@ -1576,28 +1601,42 @@ async function handlePrefixQuery(query: string, buckets: string[] = [], maxChars
           rag_mode = 'exhaustive';
         }
         
+        const normalizedTerm = term.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
         const result = {
+          id: `density_${normalizedTerm || 'term'}`,
+          content: `${term}: ${sourceCount} sources / ${molCount} molecules (${sourceDensityPct}% of sources, ${moleculeDensityPct}% of molecules) — ${tier} density → ${rag_mode}, limit ${rag_limit}`,
+          source: `density:${term}`,
+          score: sourceDensityPct / 100,
+          tags: [`#${normalizedTerm || 'density'}`, `#${tier}`, '#density'],
           term,
           atom_count: atomCount,
           tag_count: tagCount,
           molecule_count: molCount,
-          total_hits: atomCount + tagCount,
+          source_count: sourceCount,
+          density: {
+            sources: sourceCount,
+            molecules: molCount,
+            source_pct: sourceDensityPct,
+            molecule_pct: moleculeDensityPct,
+            tier,
+          },
+          total_hits: atomCount + tagCount + molCount,
           density_tier: tier,
           rag_config: {
             mode: rag_mode,
             doc_limit: rag_limit,
             recommendation: tier === 'light'
-              ? `Well-known concept (${molCount} docs). External RAG: retrieve top ${rag_limit} docs in fast mode.`
+              ? `Well-known concept (${docCount} sources, ${molCount} molecules). External RAG: retrieve top ${rag_limit} docs in fast mode.`
               : tier === 'medium'
-              ? `Moderate concept (${molCount} docs). External RAG: retrieve top ${rag_limit} docs in balanced mode.`
-              : `Rare concept (${molCount} docs). External RAG: exhaustive retrieval${rag_limit > 0 ? ` (up to ${rag_limit} docs)` : ' (all available docs)'} + radial distillation.`,
+              ? `Moderate concept (${docCount} sources, ${molCount} molecules). External RAG: retrieve top ${rag_limit} docs in balanced mode.`
+              : `Rare concept (${docCount} sources, ${molCount} molecules). External RAG: exhaustive retrieval${rag_limit > 0 ? ` (up to ${rag_limit} docs)` : ' (all available docs)'} + radial distillation.`,
           },
         };
         densityResults.push(result);
       }
       
       const summary = densityResults.map(r => 
-        `${r.term}: ${r.molecule_count} docs (${r.density_tier} → ${r.rag_config.mode}, limit ${r.rag_config.doc_limit})`
+        `${r.term}: ${r.source_count} sources / ${r.molecule_count} molecules (${r.density_tier} → ${r.rag_config.mode}, limit ${r.rag_config.doc_limit})`
       ).join(' | ');
       
       return {
